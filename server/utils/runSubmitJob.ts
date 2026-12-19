@@ -433,6 +433,44 @@ export function proxyIo(origin: string, input: RunSubmitJobInput): RunSubmitIo {
 }
 
 /**
+ * v74 官方开跑前握手：校时 → 开跑配置 → 摄像头杆 → 随机配置 → startUpNote。
+ *
+ * 旧版工具只调了其中两三个读接口；`startUpNote` 是官方开跑流程里的硬闸（status!="00" 则不允许
+ * begin），其余失败只留痕、不阻断，避免某个学校没开摄像头时误伤。
+ */
+async function runV74Prelude(io: RunSubmitIo, input: RunSubmitJobInput): Promise<{ ok: boolean; message: string }> {
+  if (isDryRun()) return { ok: true, message: '' }
+  const begin = (input.beginRequest ?? {}) as Record<string, unknown>
+  const lineId = String(begin.lineId ?? '')
+  const calls: { key: keyof typeof MP_ENDPOINTS; body: Record<string, unknown>; strict?: boolean }[] = [
+    { key: 'cameraTimeMillis', body: {} },
+    { key: 'sunRunStartConfiguration', body: { snCode: input.context.snCode } },
+    ...(lineId ? [{ key: 'cameraConfig' as const, body: { lineId } }] : []),
+    ...(lineId ? [{ key: 'sunRunRandomConfiguration' as const, body: { lineId, token: input.token } }] : []),
+    { key: 'startUpNote', body: { token: input.token }, strict: true },
+  ]
+  for (const item of calls) {
+    const meta = MP_ENDPOINTS[item.key]
+    try {
+      const res = await io.post(meta.path, item.body, 15_000)
+      const verdict = judgeMpResponse(res.json, meta.payload)
+      if (!verdict.ok) {
+        logWarn('run', `v74 开跑前握手未通过：${item.key}`, {
+          http: res.http,
+          timedOut: res.timedOut,
+          message: verdict.message,
+        })
+        if (item.strict) return { ok: false, message: verdict.message || 'startUpNote 校验未通过' }
+      }
+    } catch (err) {
+      logWarn('run', `v74 开跑前握手异常：${item.key}`, { error: err instanceof Error ? err.message : String(err) })
+      if (item.strict) return { ok: false, message: 'startUpNote 请求异常' }
+    }
+  }
+  return { ok: true, message: '' }
+}
+
+/**
  * 启动结果（🔧 2026-12-07 起首发会**先在本进程建场次**，所以结果是异步的）：
  * - `ok:true` ⇒ 场次已建、已落盘，等待/成绩/明细/判定继续在后台跑，前端轮询展示；
  * - `ok:false` + `beginFailure` ⇒ **卡在建场次**（没进等待、没发成绩）；前端按与改造前同一套口径
@@ -489,6 +527,23 @@ export async function startRunSubmitJob(input: RunSubmitJobInput, origin: string
     line: input.meta.lineName,
     km: input.meta.km,
   })
+
+  const prelude = await runV74Prelude(state.io!, input)
+  if (!prelude.ok) {
+    const message = prelude.message || '开跑前校验未通过'
+    push('error', SUBMIT_PROGRESS.beginFail(message))
+    logError('run', 'v74 开跑前握手失败（尚未创建场次）', { runId: id, message })
+    state.view.result = {
+      scoreOk: false,
+      scoreOutcome: 'failed',
+      scoreMessage: message,
+      beginFailed: true,
+      beginMessage: message,
+      scantronId: '',
+    }
+    finish('error', `开跑前校验失败：${message}`)
+    return { ok: false, message: `开跑失败：${message}`, id, beginFailure: { message, tokenExpired: false, timedOut: false } }
+  }
 
   const beginRes = await state.io.post(MP_ENDPOINTS.runBegin.path, input.beginRequest, WRITE_TIMEOUT_MS)
   const beginVerdict = judgeMpResponse(beginRes.json, MP_ENDPOINTS.runBegin.payload)
@@ -826,7 +881,48 @@ async function runJob(id: string, opts: { waitSeconds: number; durationSeconds: 
       state.view.remainingSeconds = Math.max(0, left)
     }, SECONDS_PER_TICK * 1000)
     logInfo('run', `进入真实等待（服务端计时）：${planned} 秒`, { runId: id, minutes: Math.round(planned / 60) })
-    await sleep(planned * 1000)
+    const pollStats = { pointCalls: 0, abnormalCalls: 0, errors: 0 }
+    if (isDryRun()) {
+      await sleep(planned * 1000)
+    } else {
+      // v74 官方页面跑动中每 5s 查点位、每 15s 查异常标记；补上这些节拍可减少“无客户端心跳”的特征。
+      const pollOnce = async (key: 'runPointList' | 'runPointListAbnormal'): Promise<void> => {
+        try {
+          const res = await io.post(MP_ENDPOINTS[key].path, { scantronId }, 10_000)
+          if (judgeMpResponse(res.json, MP_ENDPOINTS[key].payload).ok) {
+            if (key === 'runPointList') pollStats.pointCalls++
+            else pollStats.abnormalCalls++
+          } else {
+            pollStats.errors++
+          }
+        } catch {
+          pollStats.errors++
+        }
+      }
+      void pollOnce('runPointList')
+      void pollOnce('runPointListAbnormal')
+      const waitDeadline = waitStartedAt + planned * 1000
+      let lastPointAt = Date.now()
+      let lastAbnormalAt = Date.now()
+      while (Date.now() < waitDeadline) {
+        await sleep(Math.min(1000, Math.max(1, waitDeadline - Date.now())))
+        const now = Date.now()
+        if (now - lastPointAt >= 5000) {
+          lastPointAt = now
+          void pollOnce('runPointList')
+        }
+        if (now - lastAbnormalAt >= 15000) {
+          lastAbnormalAt = now
+          void pollOnce('runPointListAbnormal')
+        }
+      }
+      logInfo('run', '等待期 v74 点位/异常轮询完成', {
+        runId: id,
+        pointCalls: pollStats.pointCalls,
+        abnormalCalls: pollStats.abnormalCalls,
+        errors: pollStats.errors,
+      })
+    }
     if (state.timer) {
       clearInterval(state.timer)
       state.timer = null
@@ -850,6 +946,7 @@ async function runJob(id: string, opts: { waitSeconds: number; durationSeconds: 
     paperId: input.context.paperId,
     km: input.context.km,
     durationSeconds,
+    /** 轨迹与拟合度都用用户在页面选定的那一份；这里只补 v74 点字段/遥测，不再重建或替换轨迹。 */
     fitDegree: input.context.fitDegree,
     points: input.context.points,
     token: input.token,
